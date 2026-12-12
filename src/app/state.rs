@@ -163,7 +163,12 @@ impl State {
         }
 
         if self.race.is_over() && !watching {
-            self.race.restart();
+            // Evolution may have moved on during the race.
+            if self.lineup == Lineup::Contenders {
+                self.race_contenders();
+            } else {
+                self.race.restart();
+            }
         }
     }
 
@@ -329,5 +334,32 @@ impl State {
             label: None,
             recording,
         }]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Turbo does not interrupt a race, but the next one is between the latest cars, also if no
+    /// generation arrives just when the race ends.
+    #[test]
+    fn the_next_race_is_up_to_date() {
+        let mut state = State::new(1, View::Race);
+        state.auto = Auto::Turbo;
+        while state.history.len() < 3 {
+            state.update(0.0);
+        }
+        // No more news from here on.
+        while state.lab.is_busy() {
+            state.lab.report();
+        }
+        state.auto = Auto::Off;
+        assert_eq!(state.racing, 0);
+
+        state.update(1000.0);
+
+        let latest = state.history.back().map(|generation| generation.number);
+        assert_eq!(Some(state.racing), latest);
     }
 }
