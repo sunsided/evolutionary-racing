@@ -58,6 +58,28 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    /// The average of several runs. It has only [finished](Metrics::finished) if all of them
+    /// have.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are no `runs`.
+    #[must_use]
+    pub fn average(runs: &[Self]) -> Self {
+        assert!(!runs.is_empty(), "nothing to average");
+        let mean = |value: fn(&Self) -> f32| {
+            runs.iter().map(value).sum::<f32>() / crate::count(runs.len())
+        };
+
+        Self {
+            distance: mean(|m| m.distance),
+            time: mean(|m| m.time),
+            energy: mean(|m| m.energy),
+            shake: mean(|m| m.shake),
+            scrape: mean(|m| m.scrape),
+        }
+    }
+
     /// What the ride does to the driver, who sits in the hull: the shaking, plus up to
     /// [`SCRAPE_PAIN`] for the share of the way spent on the belly.
     #[must_use]
@@ -483,5 +505,22 @@ mod tests {
         assert!(carried.scrape / carried.distance < 0.1, "{carried:?}");
         assert!(dragged.distance / dragged.time < carried.distance / carried.time);
         assert!(dragged.pain() - dragged.shake > carried.pain() - carried.shake);
+    }
+
+    /// One missed finish is enough to count as not finished.
+    #[test]
+    fn the_average_finishes_only_if_every_run_does() {
+        let run = |distance| Metrics {
+            distance,
+            time: distance,
+            energy: 0.0,
+            shake: 0.0,
+            scrape: 0.0,
+        };
+
+        assert!(Metrics::average(&[run(LENGTH); 3]).finished());
+        let missed = Metrics::average(&[run(LENGTH), run(LENGTH), run(30.0)]);
+        assert!(!missed.finished());
+        assert!((missed.time - 50.0).abs() < 1e-3);
     }
 }

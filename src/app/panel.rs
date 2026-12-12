@@ -1,6 +1,6 @@
 //! Tabs and the side panel, in egui.
 
-use evolutionary_racing::evolution::Goal;
+use evolutionary_racing::evolution::{Courses, EXAM, Goal};
 use evolutionary_racing::genome::Blueprint;
 use game_toolkit::prelude::{Color, egui};
 use rapier2d::prelude::Vector;
@@ -136,6 +136,11 @@ fn show_evolution(ui: &mut egui::Ui, state: &mut State) {
     let latest = state.history.back().map_or(0, |g| g.number);
     ui.add_space(6.0);
     ui.label(egui::RichText::new(format!("Generation {latest}")).size(20.0));
+    if let Some(passed) = state.history.back().and_then(|g| g.passed) {
+        let exam = format!("The champion finishes {passed} of {EXAM} unseen courses");
+        ui.label(quiet(exam))
+            .on_hover_text("The exam: always the same courses, and nobody is bred on them");
+    }
     ui.horizontal(|ui| {
         ui.selectable_value(&mut state.auto, Auto::Watch, "Watch")
             .on_hover_text("The next generation comes when the race is over");
@@ -218,9 +223,20 @@ fn show_breeding(ui: &mut egui::Ui, state: &mut State) {
     ui.add(egui::Slider::new(&mut settings.mutation_rate, 0.0..=0.5).text("mutation"));
 }
 
-/// The seed and what to do with it.
+/// Where to drive, the seed and what to do with it.
 fn show_course(ui: &mut egui::Ui, state: &mut State) {
-    heading(ui, "Course");
+    heading(ui, "Courses");
+    let courses = &mut state.settings.courses;
+    ui.horizontal(|ui| {
+        ui.radio_value(courses, Courses::Any, "New ones every time")
+            .on_hover_text("A few per generation, and the average counts");
+        ui.radio_value(courses, Courses::This, "Only one")
+            .on_hover_text("The cars learn it by heart");
+    });
+    if state.tracks.len() > 1 {
+        show_course_choice(ui, state);
+    }
+
     ui.horizontal(|ui| {
         ui.label("seed");
         ui.add(egui::DragValue::new(&mut state.seed));
@@ -229,15 +245,35 @@ fn show_course(ui: &mut egui::Ui, state: &mut State) {
         }
     });
     ui.horizontal(|ui| {
-        let same_cars = ui.button("Move the cars there");
-        if same_cars
-            .on_hover_text("Does what they learned work elsewhere?")
-            .clicked()
-        {
-            state.change_track();
+        // With new courses every time, the cars move on anyway.
+        if state.settings.courses == Courses::This {
+            let same_cars = ui.button("Move the cars there");
+            if same_cars
+                .on_hover_text("Does what they learned work elsewhere?")
+                .clicked()
+            {
+                state.change_seed();
+            }
         }
         if ui.button("Start over").clicked() {
             state.restart();
+        }
+    });
+}
+
+/// Which of the latest courses the race view shows.
+fn show_course_choice(ui: &mut egui::Ui, state: &mut State) {
+    ui.horizontal(|ui| {
+        ui.label("watch");
+        for course in 0..state.tracks.len() {
+            let name = format!("no. {}", course + 1);
+            if ui
+                .selectable_label(course == state.course(), name)
+                .clicked()
+            {
+                state.watch_course(course);
+                state.view = View::Race;
+            }
         }
     });
 }
@@ -251,17 +287,22 @@ fn show_car(ui: &mut egui::Ui, state: &mut State, car: &Car) {
     };
     heading(ui, &format!("Car {} ({role})", car.genome.id));
     let metrics = &car.metrics;
-    let outcome = if metrics.finished() {
-        "finished"
-    } else {
-        "gave up"
+    let averages = state.tracks.len() > 1;
+    if averages {
+        ui.label(quiet("on average over its courses"));
+    }
+    let outcome = match (metrics.finished(), averages) {
+        (true, _) => "finished after",
+        (false, false) => "gave up after",
+        // It may have finished some of them.
+        (false, true) => "drove for",
     };
     let wheels = Blueprint::new(&car.genome.genes).wheels;
     let driven = wheels.iter().filter(|w| w.torque > 0.0).count();
     let parents: Vec<String> = car.genome.parents.iter().map(u32::to_string).collect();
     let rows = [
         ("distance", format!("{:.1} m", metrics.distance)),
-        (outcome, format!("after {:.1} s", metrics.time)),
+        (outcome, format!("{:.1} s", metrics.time)),
         ("energy", format!("{:.0} J", metrics.energy)),
         ("shaking", format!("{:.1} g", metrics.shake)),
         ("on its belly", format!("{:.1} m", metrics.scrape)),

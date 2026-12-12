@@ -38,6 +38,8 @@ pub struct Entry {
 
 /// A replay of several runs at once.
 pub struct Race {
+    /// The course; `None` before the first race.
+    track: Option<Arc<Track>>,
     /// Everybody on the course.
     entries: Vec<Entry>,
     /// Seconds since the start.
@@ -53,6 +55,7 @@ pub struct Race {
 impl Default for Race {
     fn default() -> Self {
         Self {
+            track: None,
             entries: Vec::new(),
             time: 0.0,
             speed: 1.5,
@@ -63,9 +66,22 @@ impl Default for Race {
 }
 
 impl Race {
-    /// Puts `entries` on the start line.
-    pub fn start(&mut self, entries: Vec<Entry>) {
+    /// The course of the race, if there has been one.
+    pub fn track(&self) -> Option<&Arc<Track>> {
+        self.track.as_ref()
+    }
+
+    /// Puts `entries`, which drove on `track`, on its start line.
+    pub fn start(&mut self, track: Arc<Track>, entries: Vec<Entry>) {
+        self.track = Some(track);
         self.entries = entries;
+        self.restart();
+    }
+
+    /// Takes everybody off the course.
+    pub fn clear(&mut self) {
+        self.track = None;
+        self.entries.clear();
         self.restart();
     }
 
@@ -122,7 +138,7 @@ impl Race {
 
 /// Draws the replay and returns nothing to click on but the cars.
 pub fn draw(ink: &mut Ink<'_, '_>, state: &State, area: Area) -> Vec<Hit> {
-    let (Some(track), Some((leader, start))) = (&state.track, state.race.leader()) else {
+    let (Some(track), Some((leader, start))) = (state.race.track(), state.race.leader()) else {
         waiting(ink, area);
         return Vec::new();
     };

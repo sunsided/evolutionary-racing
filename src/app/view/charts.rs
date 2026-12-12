@@ -1,8 +1,8 @@
 //! The charts view: the compromises between time, energy and pain in one generation, and the
-//! champion's distance and time over all generations.
+//! champion's exam, distance and time over all generations.
 
 use evolutionary_racing::count;
-use evolutionary_racing::evolution::{Contender, Generation, Goal};
+use evolutionary_racing::evolution::{Contender, EXAM, Generation, Goal};
 use evolutionary_racing::sim::Metrics;
 use evolutionary_racing::track::LENGTH;
 use rapier2d::prelude::Vector;
@@ -11,7 +11,7 @@ use super::{Hit, draw_background, draw_card, draw_note, draw_title, race};
 use crate::app::ink::{Align, Area, CORAL, GRID, Ink, MUTED, PAPER, TEAL};
 use crate::app::state::{Progress, State};
 
-/// Draws the four charts; the dots of the upper two can be pointed at.
+/// Draws the five charts; the dots of the upper two can be pointed at.
 pub fn draw(ink: &mut Ink<'_, '_>, state: &State, area: Area, pointer: Vector) -> Vec<Hit> {
     let (Some((_, generation)), Some(focus)) = (state.shown_pair(), state.focus()) else {
         race::waiting(ink, area);
@@ -22,11 +22,12 @@ pub fn draw(ink: &mut Ink<'_, '_>, state: &State, area: Area, pointer: Vector) -
     let area = area.inset(12.0 * ink.k);
     let margin = if ink.is_narrow(area) { 3.0 } else { 8.0 } * ink.k;
     let narrow = ink.is_narrow(area);
-    let panel = |column: usize, row: usize| {
+    // Two charts above three, or all five in a column.
+    let panel = |row: usize, column: usize| {
         let place = if narrow {
-            area.cell((0, row * 2 + column), (1, 4))
+            area.cell((0, row * 2 + column), (1, 5))
         } else {
-            area.cell((column, row), (2, 2))
+            area.cell((0, row), (1, 2)).cell((column, 0), (2 + row, 1))
         };
 
         place.inset(margin)
@@ -48,20 +49,29 @@ pub fn draw(ink: &mut Ink<'_, '_>, state: &State, area: Area, pointer: Vector) -
         draw_scatter(ink, place, &heading, generation, quantity, focus.genome.id)
     };
     let mut hits = scatter(panel(0, 0), "time against energy", ("J", energy as _));
-    hits.extend(scatter(panel(1, 0), "time against pain", ("g", pain as _)));
+    hits.extend(scatter(panel(0, 1), "time against pain", ("g", pain as _)));
 
+    let exam = Trend {
+        title: "unseen courses finished",
+        unit: "",
+        range: Some((0.0, count(EXAM))),
+        values: |p| p.passed.map(count),
+    };
     let distance = Trend {
         title: "champion's distance",
         unit: "m",
-        values: |p| Some(p.distance),
+        range: Some((0.0, LENGTH)),
+        values: |p| p.distance,
     };
     let time = Trend {
         title: "champion's time to the finish",
         unit: "s",
+        range: None,
         values: |p| p.time,
     };
-    draw_line(ink, panel(0, 1), &distance, &state.progress, pointer);
-    draw_line(ink, panel(1, 1), &time, &state.progress, pointer);
+    for (column, trend) in [exam, distance, time].iter().enumerate() {
+        draw_line(ink, panel(1, column), trend, &state.progress, pointer);
+    }
 
     hits
 }
@@ -72,6 +82,8 @@ struct Trend {
     title: &'static str,
     /// Its unit.
     unit: &'static str,
+    /// What the axis covers; `None` fits it to the values.
+    range: Option<(f32, f32)>,
     /// Its value in a generation, if it has one there.
     values: fn(&Progress) -> Option<f32>,
 }
@@ -136,7 +148,13 @@ impl Plot {
             let left = plot.place(plot.x.0, value);
             ink.line(left, Vector::new(plot.body.max.x, left.y), k, GRID);
             let at = left - Vector::new(8.0, 8.0) * k;
-            ink.text(at, Align::Right, &format!("{value} {y_unit}"), 12.0, MUTED);
+            ink.text(
+                at,
+                Align::Right,
+                format!("{value} {y_unit}").trim(),
+                12.0,
+                MUTED,
+            );
         }
         for value in ticks(plot.x, x_step) {
             let at = plot.place(value, plot.y.0) + Vector::new(0.0, 8.0 * k);
@@ -264,6 +282,7 @@ fn draw_line(
     &Trend {
         title,
         unit,
+        range: fixed,
         values,
     }: &Trend,
     progress: &[Progress],
@@ -295,10 +314,7 @@ fn draw_line(
     }
 
     let generations = range(progress.iter().map(|p| count(p.number)));
-    let mut span = range(points.iter().map(|p| p.1));
-    if unit == "m" {
-        span = (0.0, LENGTH);
-    }
+    let span = fixed.unwrap_or_else(|| range(points.iter().map(|p| p.1)));
     let plot = Plot::draw(ink, area, &heading, (generations, ""), (span, unit));
     let k = ink.k;
     let line: Vec<Vector> = thin_out(&points)
@@ -343,6 +359,9 @@ fn draw_crosshair(
     ink.line(Vector::new(at.x, top), Vector::new(at.x, bottom), k, MUTED);
     ink.disc(at, 6.5 * k, PAPER);
     ink.disc(at, 5.0 * k, CORAL);
-    let lines = [format!("{y:.1} {unit}"), format!("generation {x}")];
+    let lines = [
+        format!("{y:.1} {unit}").trim().to_owned(),
+        format!("generation {x}"),
+    ];
     draw_note(ink, &lines, pointer, card);
 }

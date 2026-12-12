@@ -31,7 +31,11 @@ pub fn draw(ink: &mut Ink<'_, '_>, state: &State, area: Area) -> Vec<Hit> {
         ink,
         layout.heading,
         &format!("{} different designs", designs.len()),
-        "the best car of its kind so far, dropped or not (MAP-Elites archive)",
+        if state.tracks.len() > 1 {
+            "the best of its kind so far, each on its own courses, so luck helps (MAP-Elites)"
+        } else {
+            "the best car of its kind so far, dropped or not (MAP-Elites archive)"
+        },
     );
     layout.draw_labels(ink);
 

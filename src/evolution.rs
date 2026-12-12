@@ -16,8 +16,12 @@
 //! ```
 //!
 //! NSGA-II picks parents by their scores, so the starting cars need theirs before the children
-//! are rehearsed. They usually have them, but not on a new course or when random cars fill up a
+//! are rehearsed. They usually have them, but not on new courses or when random cars fill up a
 //! grown population. The children's own scores only matter once all of them are bred.
+//!
+//! On a single course, evolution learns that course by heart. With [`Courses::Any`], every
+//! generation therefore gets a few new ones, and a car counts by its average. How well that
+//! works shows in an exam: the champion also drives [`EXAM`] courses that nobody is bred on.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -49,6 +53,11 @@ const STARTERS: u64 = 1;
 const UNBORN: CarId = 0;
 /// Time, energy and pain that count as the worst case when measuring the Pareto front.
 const REFERENCE: [f64; 3] = [90.0, 10_000.0, 10.0];
+/// Courses per generation with [`Courses::Any`]. With fewer, luck decides too often; every one
+/// costs a run per car.
+const COURSES: usize = 3;
+/// Courses in the exam.
+pub const EXAM: usize = 20;
 /// Added to the archive cost of cars that did not finish, so any finisher beats them.
 const NOT_FINISHED: f64 = 1_000.0;
 
@@ -98,11 +107,34 @@ fn trade_offs(metrics: &Metrics) -> [f64; 3] {
     [metrics.time, metrics.energy, metrics.pain()].map(f64::from)
 }
 
+/// Where the cars have to prove themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Courses {
+    /// On one course, the same in every generation.
+    This,
+    /// On several courses that are new in every generation.
+    Any,
+}
+
+impl Courses {
+    /// The seeds of the courses for generation `number` of the experiment with `seed`.
+    fn seeds(self, seed: u64, number: usize) -> impl Iterator<Item = u64> {
+        let (first, amount) = match self {
+            Self::This => (seed, 1),
+            Self::Any => (seed.wrapping_add((number * COURSES) as u64), COURSES),
+        };
+
+        (0..).take(amount).map(move |i| first.wrapping_add(i))
+    }
+}
+
 /// The knobs of the evolution; changes apply from the next generation on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
     /// What to select for.
     pub goal: Goal,
+    /// Where to drive.
+    pub courses: Courses,
     /// Cars per generation, at least 2.
     pub population: usize,
     /// Share of children with two parents; the others are mutated copies.
@@ -115,6 +147,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             goal: Goal::TradeOffs,
+            courses: Courses::Any,
             population: 40,
             crossover_rate: 0.8,
             mutation_rate: 0.08,
@@ -127,7 +160,7 @@ impl Default for Settings {
 pub struct Contender {
     /// Its genes and ancestry.
     pub genome: Genome,
-    /// Its run.
+    /// Its run, or the average of its runs if there were several courses.
     pub metrics: Metrics,
     /// Its Pareto front among the contenders, `0` being the best.
     pub front: usize,
@@ -148,6 +181,9 @@ pub struct Generation {
     /// How much of the space between worst case and perfection the finishers cover, `0..=1`:
     /// the hypervolume of their time, energy and pain.
     pub coverage: f64,
+    /// How many of the [`EXAM`] courses the champion finishes; `None` until it has been
+    /// [graded](Evolution::grade).
+    pub passed: Option<usize>,
 }
 
 impl Generation {
@@ -165,15 +201,22 @@ impl Generation {
 /// The best car found for every [`Design`], over all generations.
 pub type DesignMap = Archive<(Genome, Metrics)>;
 
-/// Runs by car.
-pub type Recordings = BTreeMap<CarId, Arc<Recording>>;
+/// Runs by car, one for every course.
+pub type Recordings = BTreeMap<CarId, Vec<Arc<Recording>>>;
 
-/// The evolution of cars for one course.
+/// The evolution of cars.
 pub struct Evolution {
     /// The knobs.
     pub settings: Settings,
-    /// The course everyone drives.
-    track: Arc<Track>,
+    /// Decides the courses, see [`Courses::seeds`].
+    seed: u64,
+    /// The courses everyone drives in the coming generation, or in the latest one until
+    /// somebody asks who is [missing](Evolution::missing).
+    tracks: Vec<Arc<Track>>,
+    /// The courses of the exam.
+    exam: Vec<Arc<Track>>,
+    /// The last car that took the exam, and how many courses it finished.
+    graded: Option<(CarId, usize)>,
     /// Source of all randomness.
     rng: SplitMix64,
     /// The id of the next car.
@@ -191,12 +234,21 @@ pub struct Evolution {
 }
 
 impl Evolution {
-    /// Starts from scratch on `track`; `seed` decides everything that follows.
+    /// Starts from scratch; `seed` decides everything that follows.
     #[must_use]
-    pub fn new(settings: Settings, track: Arc<Track>, seed: u64) -> Self {
+    pub fn new(settings: Settings, seed: u64) -> Self {
+        // Nobody gets there by counting up from a seed of their own.
+        let exam = (0..)
+            .take(EXAM)
+            .map(|i| Arc::new(Track::new(u64::MAX - i)))
+            .collect();
+
         Self {
             settings,
-            track,
+            seed,
+            tracks: Vec::new(),
+            exam,
+            graded: None,
             rng: SplitMix64::new(seed),
             next_id: UNBORN + 1,
             next_number: 0,
@@ -207,10 +259,16 @@ impl Evolution {
         }
     }
 
-    /// The course.
+    /// The courses of the latest generation, or of the coming one if it has been started.
     #[must_use]
-    pub fn track(&self) -> &Arc<Track> {
-        &self.track
+    pub fn tracks(&self) -> &[Arc<Track>] {
+        &self.tracks
+    }
+
+    /// The courses of the exam.
+    #[must_use]
+    pub fn exam(&self) -> &[Arc<Track>] {
+        &self.exam
     }
 
     /// The best car found so far for every design.
@@ -219,39 +277,71 @@ impl Evolution {
         &self.designs
     }
 
-    /// Moves the survivors to another course, where they have to prove themselves again.
-    pub fn change_track(&mut self, track: Arc<Track>) {
-        self.track = track;
-        self.recordings.clear();
-        self.newcomers.clear();
-        self.designs = empty_design_map();
+    /// Moves on to the courses of `seed`, where the survivors have to prove themselves again.
+    pub fn change_seed(&mut self, seed: u64) {
+        self.seed = seed;
     }
 
-    /// Breeds, drives and selects one generation, on all cores. Returns it with the runs of
-    /// all contenders.
+    /// Lays out the courses for the coming generation, unless that has been done.
+    fn lay_out_courses(&mut self) {
+        let seeds = || self.settings.courses.seeds(self.seed, self.next_number);
+        if self.tracks.iter().map(|track| track.seed).eq(seeds()) {
+            return;
+        }
+
+        let tracks: Vec<Arc<Track>> = seeds().map(|seed| Arc::new(Track::new(seed))).collect();
+        // Averages over ever new courses are roughly comparable; a single course is not.
+        if tracks.len() == 1 || self.tracks.len() == 1 {
+            self.designs = empty_design_map();
+        }
+        self.tracks = tracks;
+        self.recordings.clear();
+        self.newcomers.clear();
+    }
+
+    /// Breeds, drives and selects one generation, on all cores, and examines its champion.
+    /// Returns it with the runs of all contenders.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn advance(&mut self) -> (Generation, Recordings) {
         loop {
             let missing = self.missing();
             if missing.is_empty() {
-                return self.select();
+                break;
             }
 
-            let runs: Vec<Recording> = missing
+            let runs: Vec<Vec<Recording>> = missing
                 .par_iter()
-                .map(|car| drive(Blueprint::new(&car.genes), &self.track))
+                .map(|car| drive_all(car, &self.tracks))
                 .collect();
-            for (car, run) in missing.into_iter().zip(runs) {
-                self.record(car, run);
+            for (car, runs) in missing.into_iter().zip(runs) {
+                self.record(car, runs);
             }
         }
+
+        let (mut generation, recordings) = self.select();
+        if generation.passed.is_none() {
+            let runs = drive_all(&generation.champion().genome, &self.exam);
+            self.grade(&mut generation, &runs);
+        }
+
+        (generation, recordings)
+    }
+
+    /// Files the `runs` of the champion of `generation` on the [exam](Evolution::exam)
+    /// courses.
+    pub fn grade(&mut self, generation: &mut Generation, runs: &[Recording]) {
+        let passed = runs.iter().filter(|run| run.metrics.finished()).count();
+        self.graded = Some((generation.champion().genome.id, passed));
+        generation.passed = Some(passed);
     }
 
     /// The cars whose runs have to be [recorded](Evolution::record) before the coming
     /// generation can go on. Ask again after that: first come the cars it starts from, then
     /// their children. Once nobody is missing, it is time to [select](Evolution::select).
     #[must_use]
-    pub fn missing(&self) -> Vec<Genome> {
+    pub fn missing(&mut self) -> Vec<Genome> {
+        self.lay_out_courses();
+
         let starters = self.rehearse(STARTERS);
         if starters.is_empty() && !self.survivors.is_empty() {
             return self.rehearse(STARTERS + 1);
@@ -265,7 +355,7 @@ impl Evolution {
     fn rehearse(&self, generations: u64) -> Vec<Genome> {
         let unknown = RefCell::new(Vec::new());
         self.round(generations, |genome| {
-            let known = self.recordings.get(&genome.id).map(|run| run.metrics);
+            let known = self.metrics(genome.id);
             if known.is_none() {
                 unknown.borrow_mut().push(genome.clone());
             }
@@ -276,15 +366,26 @@ impl Evolution {
         unknown.into_inner()
     }
 
-    /// Files the run of one of the [missing](Evolution::missing) cars.
-    pub fn record(&mut self, car: Genome, run: Recording) {
-        if let Some(design) = run.blueprint.design() {
-            let entry = (car.clone(), run.metrics);
-            self.designs
-                .insert(entry, design_cost(&run.metrics), descriptor(design));
-        }
+    /// What is known about a car on the current courses.
+    fn metrics(&self, id: CarId) -> Option<Metrics> {
+        let runs = self.recordings.get(&id)?;
+        let runs: Vec<Metrics> = runs.iter().map(|run| run.metrics).collect();
 
-        self.recordings.insert(car.id, Arc::new(run));
+        Some(Metrics::average(&runs))
+    }
+
+    /// Files the runs of one of the [missing](Evolution::missing) cars, one for every
+    /// [course](Evolution::tracks).
+    pub fn record(&mut self, car: Genome, runs: Vec<Recording>) {
+        let design = runs[0].blueprint.design();
+        self.recordings
+            .insert(car.id, runs.into_iter().map(Arc::new).collect());
+
+        if let (Some(design), Some(metrics)) = (design, self.metrics(car.id)) {
+            let entry = (car.clone(), metrics);
+            self.designs
+                .insert(entry, design_cost(&metrics), descriptor(design));
+        }
         self.newcomers.push(car);
     }
 
@@ -301,15 +402,14 @@ impl Evolution {
             STARTERS + 1
         };
         let (survivors, rng, next_id) = self.round(generations, |genome| {
-            let run = &self.recordings[&genome.id];
             assert_eq!(
-                run.blueprint,
+                self.recordings[&genome.id][0].blueprint,
                 Blueprint::new(&genome.genes),
                 "the rehearsal bred a different car {}",
                 genome.id
             );
 
-            Some(run.metrics)
+            self.metrics(genome.id)
         });
         let veterans = std::mem::replace(&mut self.survivors, survivors);
         (self.rng, self.next_id) = (rng, next_id);
@@ -322,9 +422,9 @@ impl Evolution {
         (generation, recordings)
     }
 
-    /// One NSGA-II run over `generations`, the starting cars being the first, scoring cars with `score` (`None`: not known
-    /// yet, which only a rehearsal may say). Returns the survivors and the state of the random
-    /// numbers and ids afterwards.
+    /// One NSGA-II run over `generations`, the starting cars being the first, scoring cars with
+    /// `score` (`None`: not known yet, which only a rehearsal may say). Returns the survivors
+    /// and the state of the random numbers and ids afterwards.
     fn round(
         &self,
         generations: u64,
@@ -407,9 +507,11 @@ impl Evolution {
         }
     }
 
-    /// Writes up the generation that `veterans` and the newcomers just fought out. On a new
-    /// course the veterans drove again and are among the newcomers as well.
-    fn conclude(&mut self, veterans: Vec<Genome>) -> Generation {
+    /// Writes up the generation that `veterans` and the newcomers just fought out. On new
+    /// courses the veterans drove again and are among the newcomers as well; those that had no
+    /// place in a smaller population did not, and are left out.
+    fn conclude(&mut self, mut veterans: Vec<Genome>) -> Generation {
+        veterans.retain(|v| self.recordings.contains_key(&v.id));
         let mut newcomers = std::mem::take(&mut self.newcomers);
         newcomers.retain(|n| veterans.iter().all(|v| v.id != n.id));
         let cars = veterans
@@ -417,12 +519,14 @@ impl Evolution {
             .map(|genome| (genome, true))
             .chain(newcomers.into_iter().map(|genome| (genome, false)));
         let mut contenders: Vec<Contender> = cars
-            .map(|(genome, veteran)| Contender {
-                metrics: self.recordings[&genome.id].metrics,
-                front: 0,
-                veteran,
-                survived: self.survivors.iter().any(|s| s.id == genome.id),
-                genome,
+            .filter_map(|(genome, veteran)| {
+                Some(Contender {
+                    metrics: self.metrics(genome.id)?,
+                    front: 0,
+                    veteran,
+                    survived: self.survivors.iter().any(|s| s.id == genome.id),
+                    genome,
+                })
             })
             .collect();
         assign_fronts(&mut contenders, self.settings.goal);
@@ -436,13 +540,27 @@ impl Evolution {
 
         let number = self.next_number;
         self.next_number += 1;
+        let passed = self
+            .graded
+            .filter(|(id, _)| *id == contenders[0].genome.id)
+            .map(|(_, passed)| passed);
 
         Generation {
             number,
+            passed,
             coverage: coverage(&contenders),
             contenders,
         }
     }
+}
+
+/// Sends `car` over all `tracks`, on all cores.
+#[cfg(not(target_arch = "wasm32"))]
+fn drive_all(car: &Genome, tracks: &[Arc<Track>]) -> Vec<Recording> {
+    tracks
+        .par_iter()
+        .map(|track| drive(Blueprint::new(&car.genes), track))
+        .collect()
 }
 
 /// Hands out the next id.
@@ -516,14 +634,20 @@ fn coverage(contenders: &[Contender]) -> f64 {
 mod tests {
     use super::*;
 
-    /// A small experiment after `generations` generations.
+    /// A small experiment on one course after `generations` generations.
     fn evolve(goal: Goal, generations: usize) -> (Evolution, Vec<Generation>) {
+        evolve_on(Courses::This, goal, generations)
+    }
+
+    /// A small experiment after `generations` generations.
+    fn evolve_on(courses: Courses, goal: Goal, generations: usize) -> (Evolution, Vec<Generation>) {
         let settings = Settings {
             goal,
+            courses,
             population: 16,
             ..Settings::default()
         };
-        let mut evolution = Evolution::new(settings, Arc::new(Track::new(3)), 11);
+        let mut evolution = Evolution::new(settings, 1);
         let history = (0..generations).map(|_| evolution.advance().0).collect();
 
         (evolution, history)
@@ -574,7 +698,7 @@ mod tests {
     #[test]
     fn survivors_move_to_a_new_track() {
         let (mut evolution, history) = evolve(Goal::TradeOffs, 3);
-        evolution.change_track(Arc::new(Track::new(4)));
+        evolution.change_seed(2);
         let (next, _) = evolution.advance();
 
         assert_eq!(next.number, 3);
@@ -594,6 +718,71 @@ mod tests {
             let survivors = generation.contenders.iter().filter(|c| c.survived);
 
             assert_eq!(survivors.count(), population);
+        }
+    }
+
+    /// Every generation drives new courses, veterans included, and the seed decides them all.
+    #[test]
+    fn any_course_means_new_courses_for_everybody() {
+        let (mut evolution, history) = evolve_on(Courses::Any, Goal::TradeOffs, 3);
+        let before = evolution.tracks().to_vec();
+        let (next, recordings) = evolution.advance();
+
+        assert_eq!(evolution.tracks().len(), 3);
+        assert!(evolution.tracks().iter().all(|t| !before.contains(t)));
+        assert_eq!(next.contenders.len(), 32);
+        for car in &next.contenders {
+            let runs = &recordings[&car.genome.id];
+            let distances: f32 = runs.iter().map(|run| run.metrics.distance).sum();
+
+            assert_eq!(runs.len(), 3);
+            assert!((car.metrics.distance - distances / 3.0).abs() < 1e-3);
+        }
+        assert_eq!(history, evolve_on(Courses::Any, Goal::TradeOffs, 3).1);
+    }
+
+    /// Veterans without a place in a smaller population do not drive the new courses.
+    #[test]
+    fn population_can_shrink_on_new_courses() {
+        let (mut evolution, _) = evolve_on(Courses::Any, Goal::TradeOffs, 2);
+        evolution.settings.population = 10;
+        let (generation, _) = evolution.advance();
+
+        assert_eq!(generation.contenders.len(), 20);
+    }
+
+    /// The exam is the same for everybody, and a champion takes it once.
+    #[test]
+    fn champions_are_examined() {
+        let (evolution, history) = evolve(Goal::TradeOffs, 6);
+
+        for generation in &history {
+            let champion = &generation.champion().genome;
+            let passed = drive_all(champion, evolution.exam())
+                .iter()
+                .filter(|run| run.metrics.finished())
+                .count();
+
+            assert_eq!(generation.passed, Some(passed));
+        }
+    }
+
+    /// The design map forgets results from a single course, where times can be much better than
+    /// any average.
+    #[test]
+    fn the_design_map_starts_over_after_a_single_course() {
+        let (mut evolution, _) = evolve(Goal::TradeOffs, 5);
+        evolution.settings.courses = Courses::Any;
+        let (generation, _) = evolution.advance();
+
+        for (_, elite) in evolution.designs().elites() {
+            let id = elite.genome.0.id;
+            assert!(
+                generation
+                    .contenders
+                    .iter()
+                    .any(|c| c.genome.id == id && c.metrics == elite.genome.1)
+            );
         }
     }
 }

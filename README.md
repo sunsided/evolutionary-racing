@@ -9,6 +9,7 @@ and [rapier](https://rapier.rs) for the physics.
 
 ![Champions of different generations racing each other](docs/race.png)
 ![Two generations, the lines of descent and the genes of the champion](docs/genetics.png)
+![Compromises between the goals, and how many unseen courses the champions finish](docs/charts.png)
 
 ```sh
 task run                          # or: cargo run --release
@@ -24,10 +25,10 @@ task check
 
 | View | Shows |
 |---|---|
-| Race | Every contender of the generation at once, the champions of different generations against each other, or one selected car. |
+| Race | Every contender of the generation at once, the champions of different generations against each other, or one selected car. With several courses per generation, pick the one to watch. |
 | Genetics | Last generation's survivors, their children, and who descends from whom. Below: which gene of the selected car came from which parent, which ones mutated, and how uniform the gene pool is. |
 | Designs | The best car of each kind, by wheel count, position of the biggest wheel and hull shape. |
-| Charts | Time against energy and against pain for all finishers, and the champion's progress. |
+| Charts | Time against energy and against pain for all finishers, and the champion's progress: unseen courses finished, distance and time. |
 
 Click any car to select it. `1`-`4` switch views, `Space` pauses, `N` breeds the next
 generation, `T` toggles turbo, `Esc` quits.
@@ -42,6 +43,14 @@ generation, `T` toggles turbo, `Esc` quits.
   car. Pain is what the driver feels: the shaking, plus the share of the way spent on the belly.
 - **Run:** each car drives alone in its own physics world and is recorded. The app plays back
   the recording that was scored. The same genome always drives the same run.
+- **Courses:** on a single course, evolution learns that course by heart. So every generation gets
+  three new ones, the same for all its cars, and the average counts; survivors have to prove
+  themselves again each time. "Only one" keeps a single course instead.
+- **Exam:** every champion also drives 20 fixed courses that nobody is bred on. Distances and times
+  on ever new courses depend on how hard those are; exam results do not. Over 8 experiments of 80
+  generations, the last 20 champions finished 40 % of them when bred on one fixed course and 69 %
+  with three new ones per generation. One or two new courses did about as well most of the time,
+  but each had an experiment that got stuck near zero.
 - **Selection:** NSGA-II. With the goal "distance", only the distance counts. Otherwise the
   missing metres to the finish are a constraint: as long as nobody finishes, distance decides;
   finishers compete on time, motor energy and pain without any weights. As plain objectives,

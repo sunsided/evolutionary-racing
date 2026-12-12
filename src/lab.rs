@@ -1,7 +1,7 @@
 //! Runs the [`Evolution`] in the background, so the window never waits for physics: on a
 //! thread of its own natively, in slices between the frames in the browser, which has no
-//! threads to offer. Both follow the same orders and, on the same
-//! platform, come to the same results.
+//! threads to offer. Both follow the same orders and, on the same platform, come to the same
+//! results.
 
 #[cfg(any(test, target_arch = "wasm32"))]
 mod sliced;
@@ -22,9 +22,9 @@ use self::threaded::Worker;
 enum Order {
     /// Run one more generation with these settings.
     Advance(Settings),
-    /// Move the survivors to the course with this seed, then run one more generation.
-    ChangeTrack(u64, Settings),
-    /// Throw everything away and start over, course included, with this seed.
+    /// Move the survivors to the courses of this seed, then run one more generation.
+    ChangeSeed(u64, Settings),
+    /// Throw everything away and start over, courses included, with this seed.
     Restart(u64, Settings),
 }
 
@@ -33,30 +33,25 @@ impl Order {
     fn prepare(self, evolution: &mut Evolution) {
         match self {
             Self::Advance(settings) => evolution.settings = settings,
-            Self::ChangeTrack(seed, settings) => {
+            Self::ChangeSeed(seed, settings) => {
                 evolution.settings = settings;
-                evolution.change_track(Arc::new(Track::new(seed)));
+                evolution.change_seed(seed);
             }
-            Self::Restart(seed, settings) => *evolution = start(seed, settings),
+            Self::Restart(seed, settings) => *evolution = Evolution::new(settings, seed),
         }
     }
-}
-
-/// A new experiment, course included.
-fn start(seed: u64, settings: Settings) -> Evolution {
-    Evolution::new(settings, Arc::new(Track::new(seed)), seed)
 }
 
 /// The result of one generation.
 pub struct Report {
     /// The contenders and their fate.
     pub generation: Generation,
-    /// The run of every contender.
+    /// The runs of every contender, one for every course.
     pub recordings: Recordings,
     /// The best car of every design so far.
     pub designs: DesignMap,
-    /// The course they drove.
-    pub track: Arc<Track>,
+    /// The courses they drove. Never empty.
+    pub tracks: Vec<Arc<Track>>,
 }
 
 impl Report {
@@ -66,7 +61,7 @@ impl Report {
             generation,
             recordings,
             designs: evolution.designs().clone(),
-            track: Arc::clone(evolution.track()),
+            tracks: evolution.tracks().to_vec(),
         }
     }
 }
@@ -80,11 +75,11 @@ pub struct Lab {
 }
 
 impl Lab {
-    /// Opens the lab and orders the founders for the course with `seed`.
+    /// Opens the lab and orders the founders for the courses of `seed`.
     #[must_use]
     pub fn open(seed: u64, settings: Settings) -> Self {
         let mut lab = Self {
-            worker: Worker::new(start(seed, settings)),
+            worker: Worker::new(Evolution::new(settings, seed)),
             pending: 0,
         };
         lab.advance(settings);
@@ -103,9 +98,9 @@ impl Lab {
         self.order(Order::Advance(settings));
     }
 
-    /// Orders the next generation to drive the course with `seed`.
-    pub fn change_track(&mut self, seed: u64, settings: Settings) {
-        self.order(Order::ChangeTrack(seed, settings));
+    /// Orders the next generation to drive the courses of `seed`.
+    pub fn change_seed(&mut self, seed: u64, settings: Settings) {
+        self.order(Order::ChangeSeed(seed, settings));
     }
 
     /// Orders a new experiment with `seed`.

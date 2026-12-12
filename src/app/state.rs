@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use evolutionary_racing::evolution::{Contender, DesignMap, Generation, Settings};
+use evolutionary_racing::evolution::{Contender, DesignMap, Generation, Recordings, Settings};
 use evolutionary_racing::genome::{Blueprint, CarId, Genome};
 use evolutionary_racing::lab::{Lab, Report};
 use evolutionary_racing::sim::{Metrics, drive};
@@ -44,7 +44,7 @@ pub enum Lineup {
 pub struct Car {
     /// Its genes and ancestry.
     pub genome: Genome,
-    /// Its run on the current course.
+    /// Its run, or the average of its runs on several courses.
     pub metrics: Metrics,
 }
 
@@ -62,10 +62,13 @@ impl From<&Contender> for Car {
 pub struct Progress {
     /// Generation number.
     pub number: usize,
-    /// Distance of the champion in metres.
-    pub distance: f32,
-    /// Time of the champion in seconds, if it finished.
+    /// Distance of the champion in metres. `None` if that was on another course, which says
+    /// nothing about this one.
+    pub distance: Option<f32>,
+    /// Time of the champion in seconds, if it finished; `None` on another course as well.
     pub time: Option<f32>,
+    /// How many of the exam courses the champion finishes. Always comparable.
+    pub passed: Option<usize>,
 }
 
 /// Everything the views show.
@@ -80,26 +83,29 @@ pub struct State {
     pub view: View,
     /// When the next generation comes.
     pub auto: Auto,
-    /// The latest generations on the current course, oldest first.
+    /// The latest generations, oldest first. A change of the course starts over, unless new
+    /// courses are the rule.
     pub history: VecDeque<Generation>,
     /// The generation the genetics view shows, by number; `None` follows the latest.
     pub shown: Option<usize>,
-    /// Every generation on the current course in figures.
+    /// Every generation of the experiment in figures.
     pub progress: Vec<Progress>,
-    /// Every car that was the first to beat all before it, ready to race again.
-    champions: Vec<Entry>,
+    /// Every new champion, with the number of its first generation as one.
+    champions: Vec<(usize, Car)>,
     /// The best car per design; `None` until the first report.
     pub designs: Option<DesignMap>,
-    /// The course; `None` until the first report.
-    pub track: Option<Arc<Track>>,
+    /// The courses of the latest generation; empty until the first report.
+    pub tracks: Vec<Arc<Track>>,
+    /// The course to watch, an index into `tracks`.
+    course: usize,
     /// The car the user picked; `None` follows the champion.
     pinned: Option<Car>,
     /// Who races.
     pub lineup: Lineup,
     /// The replay.
     pub race: Race,
-    /// The latest generation, ready to race.
-    grid: Vec<Entry>,
+    /// The runs of the latest generation.
+    recordings: Recordings,
     /// The generation whose contenders race, or raced last. Turbo leaves it behind.
     pub racing: usize,
     /// A generation that waits for the current race to end.
@@ -126,11 +132,12 @@ impl State {
             progress: Vec::new(),
             champions: Vec::new(),
             designs: None,
-            track: None,
+            tracks: Vec::new(),
+            course: 0,
             pinned: None,
             lineup: Lineup::Contenders,
             race: Race::default(),
-            grid: Vec::new(),
+            recordings: Recordings::new(),
             racing: 0,
             next: None,
             impatient: false,
@@ -153,8 +160,9 @@ impl State {
         }
 
         let due = match self.auto {
-            // Ahead of time, so that there is less to wait for at the end.
-            Auto::Watch => watching && self.race.is_decided(),
+            // Ahead of time, so that there is less to wait for at the end. The browser needs
+            // all the time it can get.
+            Auto::Watch => watching && (cfg!(target_arch = "wasm32") || self.race.is_decided()),
             Auto::Turbo => true,
             Auto::Off => false,
         };
@@ -172,23 +180,20 @@ impl State {
         }
     }
 
-    /// Files a report and, unless that would interrupt something, puts its cars on the grid.
+    /// Files a report and, unless that would interrupt something, sends its cars on the course.
     fn take_in(&mut self, report: Report) {
-        let new_course = self.track.as_ref() != Some(&report.track);
-        if new_course || report.generation.number == 0 {
+        if report.generation.number == 0 {
+            self.progress.clear();
+            self.forget();
+        } else if !self.is_comparable(&report.tracks) {
             self.forget();
         }
 
-        self.grid = (report.generation.contenders.iter())
-            .map(|c| Entry {
-                id: c.genome.id,
-                label: None,
-                recording: Arc::clone(&report.recordings[&c.genome.id]),
-            })
-            .collect();
         self.file(report.generation);
+        self.recordings = report.recordings;
         self.designs = Some(report.designs);
-        self.track = Some(report.track);
+        self.tracks = report.tracks;
+        self.course = self.course.min(self.tracks.len() - 1);
 
         let interrupts = self.auto == Auto::Turbo && !self.race.is_over();
         if self.lineup == Lineup::Contenders && !interrupts {
@@ -196,15 +201,25 @@ impl State {
         }
     }
 
+    /// Whether results on `tracks` continue the ones so far: on the same course they do, and
+    /// so do averages over ever new ones.
+    fn is_comparable(&self, tracks: &[Arc<Track>]) -> bool {
+        let averages = tracks.len() > 1 && self.tracks.len() > 1;
+
+        averages || tracks == self.tracks
+    }
+
     /// Drops what belongs to another course or experiment.
     fn forget(&mut self) {
         self.history.clear();
         self.shown = None;
-        self.progress.clear();
         self.champions.clear();
         self.pinned = None;
         self.lineup = Lineup::Contenders;
-        self.race.start(Vec::new());
+        self.race.clear();
+        for past in &mut self.progress {
+            (past.distance, past.time) = (None, None);
+        }
     }
 
     /// Adds a generation to the books.
@@ -212,16 +227,13 @@ impl State {
         let champion = generation.champion();
         self.progress.push(Progress {
             number: generation.number,
-            distance: champion.metrics.distance,
+            distance: Some(champion.metrics.distance),
             time: champion.metrics.finished().then_some(champion.metrics.time),
+            passed: generation.passed,
         });
-        let reigning = self.champions.last().map(|entry| entry.id);
+        let reigning = self.champions.last().map(|(_, car)| car.genome.id);
         if reigning != Some(champion.genome.id) {
-            // The champion comes first in the generation, and so it does on the grid.
-            self.champions.extend(self.grid.first().map(|entry| Entry {
-                label: Some(format!("gen {}", generation.number)),
-                ..entry.clone()
-            }));
+            self.champions.push((generation.number, champion.into()));
         }
 
         self.history.push_back(generation);
@@ -243,10 +255,10 @@ impl State {
         self.advance();
     }
 
-    /// Sends the survivors to the course with the current seed.
-    pub fn change_track(&mut self) {
+    /// Sends the survivors to the courses of the current seed.
+    pub fn change_seed(&mut self) {
         self.impatient = true;
-        self.lab.change_track(self.seed, self.settings);
+        self.lab.change_seed(self.seed, self.settings);
     }
 
     /// Starts over with the current seed.
@@ -297,48 +309,94 @@ impl State {
             .map(Car::from)
     }
 
+    /// The course to watch, as an index into the [courses](State::tracks).
+    pub fn course(&self) -> usize {
+        self.course
+    }
+
+    /// Watches another course, with the same cars as before.
+    pub fn watch_course(&mut self, course: usize) {
+        self.course = course;
+        match self.lineup {
+            Lineup::Contenders => self.race_contenders(),
+            Lineup::Champions => self.race_champions(),
+            Lineup::Solo => self.race_solo(),
+        }
+    }
+
     /// Races the latest generation.
     pub fn race_contenders(&mut self) {
+        let (Some(generation), Some(track)) = (self.history.back(), self.tracks.get(self.course))
+        else {
+            return;
+        };
+        let entries = (generation.contenders.iter())
+            .map(|c| Entry {
+                id: c.genome.id,
+                label: None,
+                recording: Arc::clone(&self.recordings[&c.genome.id][self.course]),
+            })
+            .collect();
+
         self.lineup = Lineup::Contenders;
-        self.racing = self.history.back().map_or(0, |g| g.number);
-        self.race.start(self.grid.clone());
+        self.racing = generation.number;
+        self.race.start(Arc::clone(track), entries);
     }
 
     /// Races champions from the whole experiment against each other, first and latest included.
     pub fn race_champions(&mut self) {
+        let Some(track) = self.tracks.get(self.course) else {
+            return;
+        };
         let last = self.champions.len().saturating_sub(1);
         let places = self.champions.len().min(CHAMPIONS);
         let entries = (0..places)
-            .map(|i| self.champions[i * last / places.saturating_sub(1).max(1)].clone())
+            .map(|i| &self.champions[i * last / places.saturating_sub(1).max(1)])
             .rev()
+            .map(|(number, car)| Entry {
+                label: Some(format!("gen {number}")),
+                ..self.enter(car, track)
+            })
             .collect();
 
         self.lineup = Lineup::Champions;
-        self.race.start(entries);
+        self.race.start(Arc::clone(track), entries);
     }
 
-    /// Races the focused car alone. Cars from the past drive again and repeat their run exactly.
+    /// Races the focused car alone.
     pub fn race_solo(&mut self) {
-        let (Some(car), Some(track)) = (self.focus(), &self.track) else {
+        let (Some(car), Some(track)) = (self.focus(), self.tracks.get(self.course)) else {
             return;
         };
-        let recorded = (self.grid.iter().chain(&self.champions))
-            .find(|entry| entry.id == car.genome.id)
-            .map(|entry| Arc::clone(&entry.recording));
-        let recording =
-            recorded.unwrap_or_else(|| Arc::new(drive(Blueprint::new(&car.genome.genes), track)));
+        let entry = self.enter(&car, track);
 
         self.lineup = Lineup::Solo;
-        self.race.start(vec![Entry {
-            id: car.genome.id,
+        self.race.start(Arc::clone(track), vec![entry]);
+    }
+
+    /// Enters `car` for a race on `track`, the course to watch. Cars from the past have to drive
+    /// it first.
+    fn enter(&self, car: &Car, track: &Track) -> Entry {
+        let id = car.genome.id;
+        // shortcut: drives on the window's thread, a hitch of well under a second for a few
+        // cars; hand it to the lab if races of old cars get bigger.
+        let recording = self.recordings.get(&id).map_or_else(
+            || Arc::new(drive(Blueprint::new(&car.genome.genes), track)),
+            |runs| Arc::clone(&runs[self.course]),
+        );
+
+        Entry {
+            id,
             label: None,
             recording,
-        }]);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use evolutionary_racing::evolution::Courses;
+
     use super::*;
 
     /// Turbo does not interrupt a race, but the next one is between the latest cars, also if no
@@ -361,5 +419,52 @@ mod tests {
 
         let latest = state.history.back().map(|generation| generation.number);
         assert_eq!(Some(state.racing), latest);
+    }
+
+    /// The exam goes on across a switch to a single course; figures from other courses do not.
+    #[test]
+    fn only_the_exam_is_remembered_across_courses() {
+        let mut state = State::new(1, View::Race);
+        state.settings.population = 10;
+        let wait_for = |state: &mut State, number: usize| {
+            while state.progress.len() <= number {
+                state.hurry();
+                state.update(0.0);
+            }
+        };
+        wait_for(&mut state, 2);
+        assert!(state.progress.iter().all(|p| p.distance.is_some()));
+        while state.lab.is_busy() {
+            state.update(0.0);
+        }
+
+        state.settings.courses = Courses::This;
+        let next = state.progress.len();
+        wait_for(&mut state, next);
+
+        assert_eq!(state.tracks.len(), 1);
+        assert!(state.progress.iter().all(|p| p.passed.is_some()));
+        assert!(state.progress[..next].iter().all(|p| p.distance.is_none()));
+        assert!(state.progress[next].distance.is_some());
+    }
+
+    /// All lineups can race on every course, also cars that are long gone.
+    #[test]
+    fn every_course_can_be_watched() {
+        let mut state = State::new(1, View::Race);
+        state.settings.population = 10;
+        while state.history.len() < 4 {
+            state.hurry();
+            state.update(0.0);
+        }
+
+        for lineup in [Lineup::Contenders, Lineup::Champions, Lineup::Solo] {
+            state.lineup = lineup;
+            for course in 0..state.tracks.len() {
+                state.watch_course(course);
+
+                assert_eq!(state.race.track(), Some(&state.tracks[course]));
+            }
+        }
     }
 }

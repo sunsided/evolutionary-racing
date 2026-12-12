@@ -7,7 +7,7 @@
 //! graph LR
 //!     genome[genome: 24 numbers] --> blueprint[blueprint: hull, wheels, motors]
 //!     blueprint --> sim[sim: one rapier world per car]
-//!     track --> sim
+//!     tracks[tracks: a few per generation] --> sim
 //!     sim --> metrics[distance, time, energy, pain]
 //!     metrics --> evolution[evolution: NSGA-II round]
 //!     evolution --> genome
