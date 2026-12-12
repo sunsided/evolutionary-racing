@@ -3,7 +3,7 @@
 mod app;
 
 use anyhow::{Context as _, Result, bail};
-use game_toolkit::prelude::{AppConfig, run};
+use game_toolkit::prelude::{AppConfig, run, wgpu::PowerPreference};
 
 use crate::app::view::View;
 use crate::app::{App, Options};
@@ -23,6 +23,13 @@ fn main() -> Result<()> {
         canvas_id: Some("game".into()),
         web_css_size: true,
         touch_emulates_mouse: true,
+        // On laptops with two GPUs, Chrome can fail to show what the fast one draws, and the
+        // device is lost. Circles and lines don't need it anyway.
+        power_preference: if cfg!(target_arch = "wasm32") {
+            PowerPreference::LowPower
+        } else {
+            PowerPreference::HighPerformance
+        },
         ..Default::default()
     })
 }
