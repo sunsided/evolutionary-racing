@@ -1,0 +1,3 @@
+doc-valid-idents = ["NSGA-II", "MAP-Elites", "SplitMix64", ".."]
+too-many-lines-threshold = 60
+cognitive-complexity-threshold = 15

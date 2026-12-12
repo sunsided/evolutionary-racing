@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <!-- No pinch-zoom: on a phone every gesture should reach the app. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="description" content="Little cars evolve to drive over an obstacle course. Watch how they do it." />
+    <meta name="theme-color" content="#f7f4ec" />
+    <title>Evolutionary racing</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='15' fill='%231d2a30'/><circle cx='16' cy='16' r='10' fill='%23d95a3a'/><circle cx='16' cy='16' r='3' fill='%23f7f4ec'/></svg>" />
+    <script>
+      // winit sizes the canvas in true device pixels, but places the pointer by devicePixelRatio.
+      // Where a browser fakes the latter (device emulation, fingerprinting protection), clicks
+      // would miss their target. Without this property, winit uses the ratio for both.
+      delete window.ResizeObserverEntry?.prototype.devicePixelContentBoxSize;
+    </script>
+    <link data-trunk rel="rust" data-wasm-opt="3" />
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #f7f4ec; }
+      /* Fill the viewport, and hand every touch to the app instead of scrolling or zooming. */
+      canvas { display: block; width: 100vw; height: 100dvh; outline: none; touch-action: none; }
+    </style>
+  </head>
+  <body>
+    <canvas id="game" tabindex="0"></canvas>
+  </body>
+</html>

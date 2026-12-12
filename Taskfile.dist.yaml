@@ -1,0 +1,70 @@
+# https://taskfile.dev
+version: '3'
+
+tasks:
+  default:
+    cmds:
+      - task --list --sort=none
+    silent: true
+
+  run:
+    desc: "Watch cars evolve (options after --, e.g. task run -- --seed 7 --view genetics)"
+    cmds:
+      - cargo run --release -- {{.CLI_ARGS}}
+
+  evolve:
+    desc: "Evolve without a window, one line per generation: task evolve -- [generations] [seed] [distance]"
+    cmds:
+      - cargo run --release --example evolve -- {{.CLI_ARGS}}
+
+  web:
+    desc: Run in the browser with live rebuild at http://localhost:8080 (needs trunk)
+    preconditions: &web-preconditions
+      - sh: command -v trunk
+        msg: "trunk not found: run cargo install trunk --locked"
+      - sh: rustup target list --installed | grep -qx wasm32-unknown-unknown
+        msg: "wasm target missing: run rustup target add wasm32-unknown-unknown"
+    cmds:
+      - trunk serve --release {{.CLI_ARGS}}
+
+  web:lan:
+    desc: Like web, but reachable from phones on the same network (trunk prints the URLs)
+    preconditions: *web-preconditions
+    cmds:
+      - trunk serve --release --address 0.0.0.0 {{.CLI_ARGS}}
+
+  web:build:
+    desc: Build the static site into dist/
+    preconditions: *web-preconditions
+    cmds:
+      - trunk build --release {{.CLI_ARGS}}
+
+  test:
+    desc: Run the tests
+    cmds:
+      - cargo test {{.CLI_ARGS}}
+
+  fmt:
+    desc: Format the sources
+    cmds:
+      - cargo fmt
+
+  check:
+    desc: Format check, clippy and docs, warnings are errors
+    env:
+      RUSTDOCFLAGS: -D warnings
+    cmds:
+      - cargo fmt --check
+      - cargo clippy --all-targets -- -D warnings
+      - cargo clippy --target wasm32-unknown-unknown -- -D warnings
+      - cargo doc --no-deps --document-private-items
+
+  screenshot:
+    desc: "Save what a view shows: task screenshot VIEW=genetics GENERATIONS=25 OUT=screenshots/genetics.png"
+    vars:
+      VIEW: '{{ .VIEW | default "race" }}'
+      GENERATIONS: '{{ .GENERATIONS | default "25" }}'
+      OUT: '{{ .OUT | default "screenshots/window.png" }}'
+    cmds:
+      - mkdir -p "$(dirname "{{.OUT}}")"
+      - cargo run --release -- --view {{.VIEW}} --generations {{.GENERATIONS}} --screenshot "{{.OUT}}"
